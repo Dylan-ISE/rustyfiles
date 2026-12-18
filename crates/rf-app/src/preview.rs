@@ -2,7 +2,9 @@
 //! focused item. Content is read on background threads; nothing here blocks the UI.
 
 use crate::t;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -12,6 +14,7 @@ use rf_core::{Entry, format};
 
 use crate::icons::{self, Category};
 use crate::image_cache::ImageCache;
+use crate::look::viewers::text::{Spans, syntax_highlight};
 use crate::theme::{self, Palette};
 
 // the same pane laid out for a wide and low box (setting preview_position = bottom)
@@ -102,6 +105,9 @@ pub struct Preview {
     trace: crate::preview_trace::PaneTrace,
     /// Sniffed `.ts` classification for the current target (`true` = MPEG transport stream, `false` = text/TypeScript).
     ts_video: Option<(PathBuf, bool)>,
+    /// Code colours of the current target's text head, as the Space preview's text viewer draws them (issue 3679).
+    /// `None` for plain text, Markdown and tables.
+    spans: Option<(PathBuf, Arc<Spans>)>,
     /// Two files selected in the list, or one in each pane of a split tab (issue 1915): the upper (or left pane's) one first.
     pair: Option<(PathBuf, PathBuf)>,
     /// Their diff, shown in place of one file's preview once "Karşılaştır" is pressed. It is never made unasked: two files that
@@ -150,6 +156,44 @@ enum Extra {
     /// (name, is folder, size) of the top-level entries, and how many there are in total.
     Archive(Vec<(String, bool, u64)>, usize),
     Shortcut { target: String, args: String, dir: String },
+}
+
+/// The pane's text block for a non-Markdown, non-table file: a code file gets the same syntect colours as the Space
+/// preview's text viewer (issue 3679). Text with right-to-left rows stays plain: the highlighter's ranges point into a
+/// left-to-right layout that `rtl_markdown` draws differently.
+fn code_or_plain(text: &SharedString, spans: Option<&Arc<Spans>>, window: &Window, cx: &App) -> AnyElement {
+    if let Some(s) = spans {
+        if !crate::rtl::has_rtl(text) {
+            return code_text(text, s);
+        }
+    }
+    crate::look::viewers::rtl_markdown::plain_text(text, window, cx)
+}
+
+/// The head as one text whose highlight ranges point into it, the way `look::viewers::text` draws its lines.
+fn code_text(text: &SharedString, spans: &Arc<Spans>) -> AnyElement {
+    let highlights: Vec<(Range<usize>, HighlightStyle)> = code_highlights(text, spans)
+        .into_iter()
+        .map(|(r, c)| (r, HighlightStyle { color: Some(rgb(c).into()), ..Default::default() }))
+        .collect();
+    StyledText::new(text.clone()).with_highlights(highlights).into_any_element()
+}
+
+/// The viewer's per-line byte ranges and colours as ranges into the whole text: each line's offsets shift by the length of
+/// everything before it, its line ending included.
+fn code_highlights(text: &str, spans: &Spans) -> Vec<(Range<usize>, u32)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    // (only at '\n', as `syntect::util::LinesWithEndings` does in the viewer: at a CRLF the '\r' stays with its line)
+    for (line, line_spans) in text.split_inclusive('\n').zip(spans.iter()) {
+        for (r, c) in line_spans {
+            if r.end <= line.len() && line.is_char_boundary(r.start) && line.is_char_boundary(r.end) {
+                out.push(((off + r.start)..(off + r.end), *c));
+            }
+        }
+        off += line.len();
+    }
+    out
 }
 
 fn is_markdown(e: &Entry) -> bool {
@@ -305,6 +349,7 @@ impl Preview {
             wide: None,
             trace: Default::default(),
             ts_video: None,
+            spans: None,
             pair: None,
             diff: None,
         }
@@ -1103,22 +1148,30 @@ impl Preview {
             }
         }
         if let Some((path, e)) = &self.target {
+            // (the same theme pick as the Space preview's text viewer)
+            let dark = matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
             if !e.is_dir() && e.ext.eq_ignore_ascii_case("ts") && e.size > 0 && !e.is_cloud_placeholder() && (!in_archive || e.size <= crate::archive_view::PREVIEW_EXTRACT_MAX) {
                 let path = path.clone();
                 let p2 = path.clone();
                 let read = cx.background_spawn(async move {
                     let real = if p2.exists() { Some(p2) } else { crate::archive_view::real_copy(&p2) };
                     match real {
-                        Some(r) if crate::video_thumb::is_video_file(&r) => (true, None),
-                        Some(r) => (false, read_text_head(&r)),
-                        None => (false, None),
+                        Some(r) if crate::video_thumb::is_video_file(&r) => (true, None, None),
+                        Some(r) => {
+                            let text = read_text_head(&r);
+                            // (issue 3679: the same colours as the Space preview, off the UI thread)
+                            let spans = text.as_ref().and_then(|t| syntax_highlight(&r, t, dark));
+                            (false, text, spans)
+                        }
+                        None => (false, None, None),
                     }
                 });
                 self._task = Some(cx.spawn(async move |this, cx| {
-                    let (is_video, text) = read.await;
+                    let (is_video, text, spans) = read.await;
                     let _ = this.update(cx, |v, cx| {
                         v.ts_video = Some((path.clone(), is_video));
-                        v.text = text.map(|t| (path, t.into()));
+                        v.text = text.map(|t| (path.clone(), t.into()));
+                        v.spans = spans.map(|s| (path, Arc::new(s)));
                         cx.notify();
                     });
                 }));
@@ -1131,17 +1184,23 @@ impl Preview {
                     let real = if p2.exists() { Some(p2) } else { crate::archive_view::real_copy(&p2) };
                     // (Markdown without HTML blocks: they close the app, see `html_blocks_as_text`; GitHub's alerts as titled quotes,
                     // as DirectLook shows them, Discord 2026-12-09)
-                    real.and_then(|r| read_text_head(&r)).map(|t| {
-                        use crate::look::viewers::markdown::{github_alerts, html_blocks_as_text};
-                        if md { html_blocks_as_text(&github_alerts(&t)) } else { t }
+                    real.and_then(|r| {
+                        read_text_head(&r).map(|t| {
+                            // (issue 3679: code is coloured like in the Space preview, on this same background thread)
+                            let spans = if md { None } else { syntax_highlight(&r, &t, dark) };
+                            use crate::look::viewers::markdown::{github_alerts, html_blocks_as_text};
+                            if md { (html_blocks_as_text(&github_alerts(&t)), None) } else { (t, spans) }
+                        })
                     })
                 });
                 self._task = Some(cx.spawn(async move |this, cx| {
-                    let text = read.await;
-                    let _ = this.update(cx, |v, cx| {
-                        v.text = text.map(|t| (path, t.into()));
-                        cx.notify();
-                    });
+                    if let Some((text, spans)) = read.await {
+                        let _ = this.update(cx, |v, cx| {
+                            v.text = Some((path.clone(), text.into()));
+                            v.spans = spans.map(|s| (path, Arc::new(s)));
+                            cx.notify();
+                        });
+                    }
                 }));
             }
         }
@@ -1505,6 +1564,7 @@ impl Preview {
         if let Some((tp, text)) = &self.text {
             if *tp == path {
                 let md = is_markdown(&e);
+                let spans = self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.clone());
                 col = col.child(
                     div()
                         .id("preview-text")
@@ -1519,7 +1579,7 @@ impl Preview {
                         .text_xs()
                         // (right-to-left lines and Markdown blocks are drawn by `rtl_markdown`: the toolkit lays them out left to right)
                         .when(is_table(&e), |d| d.p_0().child(table_preview("pv-table", text, &e.ext, &p)))
-                        .when(!md && !is_table(&e), |d| d.font_family("Cascadia Mono").text_color(p.text_secondary).child(crate::look::viewers::rtl_markdown::plain_text(text, window, cx)))
+                        .when(!md && !is_table(&e), |d| d.font_family("Cascadia Mono").text_color(p.text_secondary).child(code_or_plain(text, spans.as_ref(), window, cx)))
                         .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions()))),
                 );
             }
@@ -1879,6 +1939,26 @@ mod tests {
         let rows = item_property_rows(Path::new(r"C:\parent\photo.jpg"), &entry, None, &media);
         assert_eq!(rows.len(), 6);
         assert!(rows.iter().any(|(_, value)| value == "1920 x 1080"));
+    }
+
+    #[test]
+    fn code_highlights_point_into_the_whole_text() {
+        use crate::look::viewers::text::Spans;
+        // two lines, the second coloured: its ranges shift by the first line's length, ending included
+        let text = "let a = 1;\r\nlet b = 2;\r\n";
+        let spans: Spans = vec![vec![], vec![(4..5, 0x00ff00)]];
+        let hl = super::code_highlights(text, &spans);
+        assert_eq!(hl, vec![(16..17, 0x00ff00)]);
+        assert_eq!(&text[16..17], "b");
+    }
+
+    #[test]
+    fn the_pane_highlights_code_and_leaves_plain_text_alone() {
+        use super::syntax_highlight;
+        // the extension decides, the file need not exist: the viewer looks at no more than the name
+        assert!(syntax_highlight(Path::new(r"C:\x\sample.rs"), "fn main() {}\n", true).is_some());
+        // a known text extension with no syntax of its own stays uncoloured, as in the Space preview
+        assert!(syntax_highlight(Path::new(r"C:\x\notes.txt"), "just words\n", true).is_none());
     }
 
     #[test]

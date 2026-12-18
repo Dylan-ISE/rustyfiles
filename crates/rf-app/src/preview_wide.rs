@@ -26,6 +26,7 @@ impl Preview {
         let video_on = playable && video && !self.occluded && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
 
         let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
+        let spans = self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.clone());
         let has_extra = self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
         let has_block = text.is_some() || has_extra;
         let kind = if has_block {
@@ -177,7 +178,7 @@ impl Preview {
                     .border_color(p.border)
                     .text_xs()
                     // (right-to-left lines and Markdown blocks are drawn by `rtl_markdown`: the toolkit lays them out left to right)
-                    .when(!md, |d| d.font_family("Cascadia Mono").text_color(p.text_secondary).child(crate::look::viewers::rtl_markdown::plain_text(&text, window, cx)))
+                    .when(!md, |d| d.font_family("Cascadia Mono").text_color(p.text_secondary).child(code_or_plain(&text, spans.as_ref(), window, cx)))
                     .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions())))
                     .into_any_element(),
             )
