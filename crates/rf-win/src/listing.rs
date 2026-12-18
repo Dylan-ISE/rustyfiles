@@ -92,21 +92,33 @@ fn list_dir_here(
     pattern.push(0);
 
     let mut data = WIN32_FIND_DATAW::default();
-    let handle = unsafe {
-        FindFirstFileExW(
-            PCWSTR(pattern.as_ptr()),
-            FindExInfoBasic,
-            &mut data as *mut _ as *mut _,
-            FindExSearchNameMatch,
-            None,
-            FIND_FIRST_EX_LARGE_FETCH,
-        )
-    };
-    let handle = match handle {
-        Ok(h) => h,
-        Err(_) => {
-            let err = unsafe { GetLastError() };
-            return find_failure(err.0, is_drive_root(dir));
+    let mut large_fetch = FIND_FIRST_EX_LARGE_FETCH;
+    let handle = loop {
+        let handle = unsafe {
+            FindFirstFileExW(
+                PCWSTR(pattern.as_ptr()),
+                FindExInfoBasic,
+                &mut data as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                None,
+                large_fetch,
+            )
+        };
+        match handle {
+            Ok(h) => break h,
+            Err(_) => {
+                let err = unsafe { GetLastError() };
+                // ERROR_NO_MORE_FILES (18) from the first call is never a real answer: a directory find
+                // always has "." to return, even in an empty folder. Some file systems give it anyway for
+                // the large-fetch call on a drive's root (issue 3729: exFAT and FAT drives E: and F: said
+                // "Listeleme hatası (kod 18)" while their subfolders opened fine), so the plain call,
+                // without the large fetch, is tried once before the failure is believed.
+                if err == ERROR_NO_MORE_FILES && large_fetch == FIND_FIRST_EX_LARGE_FETCH {
+                    large_fetch = Default::default();
+                    continue;
+                }
+                return find_failure(err.0, is_drive_root(dir));
+            }
         }
     };
 
@@ -243,8 +255,10 @@ fn find_failure(code: u32, drive_root: bool) -> Result<usize, ListError> {
     Err(match code {
         2 => return Ok(0), // ERROR_FILE_NOT_FOUND: an empty root
         // ERROR_INVALID_FUNCTION / ERROR_UNRECOGNIZED_VOLUME on a drive's root: a blank CD or DVD (or a disc with no file system
-        // yet), which File Explorer shows as an empty disc to burn; it said "List error (code 1)" (issue 1834)
-        1 | 1005 if drive_root => return Ok(0),
+        // yet), which File Explorer shows as an empty disc to burn; it said "List error (code 1)" (issue 1834). The spurious
+        // ERROR_NO_MORE_FILES (18) of issue 3729 that survives the plain-call retry says the same: a readable root is never
+        // without "." to return, so a root that still says 18 is treated as empty, not as an error.
+        1 | 18 | 1005 if drive_root => return Ok(0),
         3 => ListError::NotFound,      // ERROR_PATH_NOT_FOUND
         5 => ListError::AccessDenied,  // ERROR_ACCESS_DENIED
         // ERROR_INVALID_NAME / ERROR_DIRECTORY / ERROR_BAD_PATHNAME
@@ -289,6 +303,9 @@ mod tests {
     fn a_blank_disc_is_an_empty_drive() {
         assert_eq!(find_failure(1, true).ok(), Some(0));
         assert_eq!(find_failure(1005, true).ok(), Some(0));
+        // issue 3729: the spurious ERROR_NO_MORE_FILES of an exFAT/FAT root that survives the plain-call retry
+        assert_eq!(find_failure(18, true).ok(), Some(0));
+        assert!(matches!(find_failure(18, false), Err(ListError::Os(18))));
         assert!(matches!(find_failure(1, false), Err(ListError::Os(1))));
         assert!(matches!(find_failure(21, true), Err(ListError::NotReady)));
         assert_eq!(find_failure(2, false).ok(), Some(0));
