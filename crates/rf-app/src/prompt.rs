@@ -334,6 +334,12 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let ob = window.bounds();
     let origin = point(ob.origin.x + (ob.size.width - px(width)) / 2., ob.origin.y + (ob.size.height - px(height)) / 2.);
     let dark = Palette::for_window(window).dark;
+    // The dialog follows the popup menus' material when one is chosen, as the menus and the other popups do (issue 3660);
+    // Automatic keeps it on the glass as before (the windowed dialog is only asked from a window that shows glass).
+    let material = cx.global::<crate::settings::Settings>().menu_material;
+    let (liquid, window_background) = material
+        .for_panel(true, false, crate::settings::materials_available(), crate::settings::glass_available())
+        .map_or((true, theme::popup_material(true)), |(liquid, bg, _)| (liquid, bg));
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(height))))),
         display_id: window.display(cx).map(|d| d.id()),
@@ -344,7 +350,7 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: theme::popup_material(true),
+        window_background,
         ..Default::default()
     };
     let made: Rc<std::cell::RefCell<Option<Entity<DialogView>>>> = Rc::default();
@@ -356,8 +362,11 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
         crate::glass::keep_out_of_capture(hwnd);
         let view = make_view(parts, Some(owner), w, cx);
         view.update(cx, |v, cx| {
-            v.glass = Some(crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
-            v._glass_watch = Some(crate::glass_watch::watch(cx, |t: &mut DialogView| t.glass.as_mut()));
+            // an opaque material draws its own card: the glass would sit under nothing visible
+            if liquid {
+                v.glass = Some(crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
+                v._glass_watch = Some(crate::glass_watch::watch(cx, |t: &mut DialogView| t.glass.as_mut()));
+            }
         });
         snap_pointer(&view, w, cx);
         focus_view(&view, w, cx);
